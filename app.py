@@ -3,10 +3,12 @@ Flask API wrapper for the OMR reader.
 Exposes one endpoint: POST /read-omr  (multipart/form-data, field name "image")
 Accepts JPG/PNG/etc images OR PDF files (single or multi-page).
 
-Response shape:
-  - Single image or single-page PDF: { "answers": [ {"q":1,"answer":"B"}, ... ] }
-  - Multi-page PDF (e.g. one page per student):
-        { "pages": [ {"page":1, "answers": [...]}, {"page":2, "answers": [...]}, ... ] }
+Response shape (always the same, regardless of file type):
+  {
+    "answers": [ {"q":1,"answer":"B"}, ... ],      // page 1's answers, for convenience
+    "pages": [ {"page":1, "answers":[...]}, ... ],  // every page, e.g. one per student
+    "page_count": 1
+  }
 
 Run locally:
     pip install -r requirements.txt
@@ -252,12 +254,13 @@ def read_omr():
         return jsonify({"error": str(e)}), 500
 
     if len(pages) == 1:
-        # Backward compatible: single image or single-page PDF returns
-        # the same shape as before -- { "answers": [...] }
-        return jsonify({"answers": pages[0]["answers"]})
+        # Single image or single-page PDF: include both shapes so any
+        # frontend code works -- "answers" directly, and "pages" too.
+        return jsonify({"answers": pages[0]["answers"], "pages": pages, "page_count": 1})
     else:
-        # Multi-page PDF (e.g. one page per student): return per-page results
-        return jsonify({"pages": pages})
+        # Multi-page PDF (e.g. one page per student): "answers" mirrors
+        # page 1 for convenience; "pages" has the full per-student breakdown.
+        return jsonify({"answers": pages[0]["answers"], "pages": pages, "page_count": len(pages)})
 
 
 @app.route("/health", methods=["GET"])

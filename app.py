@@ -1,21 +1,24 @@
 """
 Flask API wrapper for the OMR reader.
 Exposes one endpoint: POST /read-omr  (multipart/form-data, field name "image")
-Returns JSON: { "answers": [ {"q":1,"answer":"B"}, ... ] }
+Accepts JPG/PNG/etc images OR PDF files (single or multi-page).
+
+Response shape:
+  - Single image or single-page PDF: { "answers": [ {"q":1,"answer":"B"}, ... ] }
+  - Multi-page PDF (e.g. one page per student):
+        { "pages": [ {"page":1, "answers": [...]}, {"page":2, "answers": [...]}, ... ] }
 
 Run locally:
-    pip install flask flask-cors opencv-python numpy
+    pip install -r requirements.txt
     python3 app.py
     -> serves on http://localhost:8080
-
-Deploy to Google Cloud Run (works well alongside an AI Studio app):
-    gcloud run deploy omr-reader --source . --region us-central1 --allow-unauthenticated
 """
 
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 import cv2
 import numpy as np
+import fitz  # PyMuPDF, for reading PDF files
 import io
 
 app = Flask(__name__)
@@ -136,12 +139,27 @@ def read_answers(thresh_img, grid, num_cols, num_rows, num_blocks, options_per_q
     return results
 
 
-def process_omr(image_bytes, blocks=4, rows_per_block=25, options=4):
-    arr = np.frombuffer(image_bytes, dtype=np.uint8)
-    image = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if image is None:
-        raise ValueError("Could not decode image")
+def is_pdf(file_bytes):
+    return file_bytes[:5] == b"%PDF-"
 
+
+def pdf_to_page_images(pdf_bytes, dpi=300):
+    """Render every page of a PDF to a BGR numpy image (OpenCV format)."""
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    zoom = dpi / 72  # PDF points are 72 per inch
+    matrix = fitz.Matrix(zoom, zoom)
+    images = []
+    for page in doc:
+        pix = page.get_pixmap(matrix=matrix, colorspace=fitz.csRGB)
+        img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+        img_bgr = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+        images.append(img_bgr)
+    doc.close()
+    return images
+
+
+def process_omr_image(image, blocks=4, rows_per_block=25, options=4):
+    """Run the OMR pipeline on an already-decoded BGR image (numpy array)."""
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     grid_top = find_header_bar_bottom(gray)
     grid_bottom = min(gray.shape[0], grid_top + 1010)
@@ -154,26 +172,78 @@ def process_omr(image_bytes, blocks=4, rows_per_block=25, options=4):
     return read_answers(thresh, grid, num_cols, num_rows, blocks, options)
 
 
+def process_omr(file_bytes, blocks=4, rows_per_block=25, options=4):
+    """Accepts raw bytes of either an image (jpg/png/etc) or a PDF.
+    Returns a list of {"page": N, "answers": [...]}, one entry per page
+    (a plain image is treated as a single page)."""
+    if is_pdf(file_bytes):
+        page_images = pdf_to_page_images(file_bytes)
+        if not page_images:
+            raise ValueError("PDF has no pages or could not be read")
+    else:
+        arr = np.frombuffer(file_bytes, dtype=np.uint8)
+        image = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if image is None:
+            raise ValueError("Could not decode file as an image or PDF")
+        page_images = [image]
+
+    pages = []
+    for i, img in enumerate(page_images, start=1):
+        answers = process_omr_image(img, blocks, rows_per_block, options)
+        pages.append({"page": i, "answers": answers})
+    return pages
+
+
 # ---- API endpoint ----
 
 @app.route("/read-omr", methods=["POST"])
 def read_omr():
-    if "image" not in request.files:
-        return jsonify({"error": "No image file uploaded (expected field name 'image')"}), 400
+    import base64
 
-    file = request.files["image"]
-    image_bytes = file.read()
+    image_bytes = None
+    blocks, rows_per_block, options = 4, 25, 4
 
-    blocks = int(request.form.get("blocks", 4))
-    rows_per_block = int(request.form.get("rows_per_block", 25))
-    options = int(request.form.get("options", 4))
+    # Case 1: multipart/form-data file upload (field name "image")
+    if "image" in request.files:
+        image_bytes = request.files["image"].read()
+        blocks = int(request.form.get("blocks", 4))
+        rows_per_block = int(request.form.get("rows_per_block", 25))
+        options = int(request.form.get("options", 4))
+
+    # Case 2: JSON body with a base64 string, e.g. {"image": "data:image/jpeg;base64,...."}
+    elif request.is_json:
+        data = request.get_json(silent=True) or {}
+        img_field = data.get("image") or data.get("image_base64") or data.get("file") or data.get("pdf")
+        if img_field:
+            # strip data URL prefix if present, e.g. "data:image/jpeg;base64,"
+            if "," in img_field and img_field.strip().startswith("data:"):
+                img_field = img_field.split(",", 1)[1]
+            try:
+                image_bytes = base64.b64decode(img_field)
+            except Exception:
+                image_bytes = None
+        blocks = int(data.get("blocks", 4))
+        rows_per_block = int(data.get("rows_per_block", 25))
+        options = int(data.get("options", 4))
+
+    if not image_bytes:
+        return jsonify({
+            "error": "No image found. Send multipart/form-data with field 'image', "
+                     "or JSON with a base64 'image' field."
+        }), 400
 
     try:
-        answers = process_omr(image_bytes, blocks, rows_per_block, options)
+        pages = process_omr(image_bytes, blocks, rows_per_block, options)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-    return jsonify({"answers": answers})
+    if len(pages) == 1:
+        # Backward compatible: single image or single-page PDF returns
+        # the same shape as before -- { "answers": [...] }
+        return jsonify({"answers": pages[0]["answers"]})
+    else:
+        # Multi-page PDF (e.g. one page per student): return per-page results
+        return jsonify({"pages": pages})
 
 
 @app.route("/health", methods=["GET"])

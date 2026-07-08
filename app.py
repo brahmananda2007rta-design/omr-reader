@@ -1,0 +1,187 @@
+"""
+Flask API wrapper for the OMR reader.
+Exposes one endpoint: POST /read-omr  (multipart/form-data, field name "image")
+Returns JSON: { "answers": [ {"q":1,"answer":"B"}, ... ] }
+
+Run locally:
+    pip install flask flask-cors opencv-python numpy
+    python3 app.py
+    -> serves on http://localhost:8080
+
+Deploy to Google Cloud Run (works well alongside an AI Studio app):
+    gcloud run deploy omr-reader --source . --region us-central1 --allow-unauthenticated
+"""
+
+from flask import Flask, request, jsonify
+from flask_cors import CORS
+import cv2
+import numpy as np
+import io
+
+app = Flask(__name__)
+CORS(app)  # allow requests from your AI Studio app's frontend domain
+
+
+# ---- OMR logic (same as omr_reader_v2.py) ----
+
+def find_header_bar_bottom(gray):
+    h, w = gray.shape
+    dark_ratio = (gray < 100).sum(axis=1) / w
+    bar_rows = [y for y in range(h) if dark_ratio[y] > 0.6]
+    if not bar_rows:
+        return 0
+    bands = []
+    band = [bar_rows[0]]
+    for y in bar_rows[1:]:
+        if y - band[-1] <= 5:
+            band.append(y)
+        else:
+            bands.append(band)
+            band = [y]
+    bands.append(band)
+    return bands[-1][-1] + 5
+
+
+def cluster_1d(values, gap_threshold):
+    order = sorted(range(len(values)), key=lambda i: values[i])
+    clusters = []
+    current = [order[0]]
+    for idx in order[1:]:
+        if values[idx] - values[current[-1]] > gap_threshold:
+            clusters.append(current)
+            current = [idx]
+        else:
+            current.append(idx)
+    clusters.append(current)
+    return clusters
+
+
+def detect_bubbles(gray_grid):
+    thresh = cv2.threshold(gray_grid, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+    contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    bubbles = []
+    for c in contours:
+        x, y, w, h = cv2.boundingRect(c)
+        if w == 0 or h == 0:
+            continue
+        area = cv2.contourArea(c)
+        circularity = area / (w * h)
+        ar = w / float(h)
+        if 18 <= w <= 34 and 18 <= h <= 34 and 0.8 <= ar <= 1.2 and circularity > 0.55:
+            bubbles.append({"cx": x + w / 2, "cy": y + h / 2, "contour": c, "bbox": (x, y, w, h)})
+    return bubbles, thresh
+
+
+def build_grid(bubbles, num_blocks=4, questions_per_block=25, options_per_q=4,
+               col_gap=30, row_gap=15):
+    xs = [b["cx"] for b in bubbles]
+    ys = [b["cy"] for b in bubbles]
+
+    col_clusters = cluster_1d(xs, col_gap)
+    row_clusters = cluster_1d(ys, row_gap)
+
+    col_centers = sorted(
+        [(sum(xs[i] for i in cl) / len(cl), cl) for cl in col_clusters],
+        key=lambda t: t[0])
+    row_centers = sorted(
+        [(sum(ys[i] for i in cl) / len(cl), cl) for cl in row_clusters],
+        key=lambda t: t[0])
+
+    col_x = [c[0] for c in col_centers]
+    row_y = [r[0] for r in row_centers]
+
+    grid = {}
+    for b in bubbles:
+        col_idx = min(range(len(col_x)), key=lambda i: abs(col_x[i] - b["cx"]))
+        row_idx = min(range(len(row_y)), key=lambda i: abs(row_y[i] - b["cy"]))
+        grid[(row_idx, col_idx)] = b
+
+    return grid, len(col_x), len(row_y)
+
+
+def read_answers(thresh_img, grid, num_cols, num_rows, num_blocks, options_per_q,
+                  min_fill_ratio=0.6, ambiguity_gap=0.25):
+    option_labels = [chr(ord('A') + i) for i in range(options_per_q)]
+    results = []
+
+    for row_idx in range(num_rows):
+        for block in range(num_blocks):
+            q_num = block * num_rows + row_idx + 1
+            fill_ratios = []
+            for opt in range(options_per_q):
+                col_idx = block * options_per_q + opt
+                b = grid.get((row_idx, col_idx))
+                if b is None:
+                    fill_ratios.append(0.0)
+                    continue
+                mask = np.zeros(thresh_img.shape, dtype="uint8")
+                cv2.drawContours(mask, [b["contour"]], -1, 255, -1)
+                masked = cv2.bitwise_and(thresh_img, thresh_img, mask=mask)
+                filled_px = cv2.countNonZero(masked)
+                contour_area = cv2.contourArea(b["contour"]) or 1
+                fill_ratios.append(filled_px / contour_area)
+
+            max_ratio = max(fill_ratios)
+            sorted_ratios = sorted(fill_ratios, reverse=True)
+
+            if max_ratio < min_fill_ratio:
+                results.append({"q": q_num, "answer": None, "note": "blank"})
+            elif len(sorted_ratios) > 1 and (sorted_ratios[0] - sorted_ratios[1]) < ambiguity_gap:
+                results.append({"q": q_num, "answer": None, "note": "multiple/ambiguous marks"})
+            else:
+                idx = fill_ratios.index(max_ratio)
+                results.append({"q": q_num, "answer": option_labels[idx]})
+
+    results.sort(key=lambda r: r["q"])
+    return results
+
+
+def process_omr(image_bytes, blocks=4, rows_per_block=25, options=4):
+    arr = np.frombuffer(image_bytes, dtype=np.uint8)
+    image = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if image is None:
+        raise ValueError("Could not decode image")
+
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    grid_top = find_header_bar_bottom(gray)
+    grid_bottom = min(gray.shape[0], grid_top + 1010)
+    gray_grid = gray[grid_top:grid_bottom, :]
+
+    bubbles, thresh = detect_bubbles(gray_grid)
+    grid, num_cols, num_rows = build_grid(
+        bubbles, num_blocks=blocks, questions_per_block=rows_per_block, options_per_q=options)
+
+    return read_answers(thresh, grid, num_cols, num_rows, blocks, options)
+
+
+# ---- API endpoint ----
+
+@app.route("/read-omr", methods=["POST"])
+def read_omr():
+    if "image" not in request.files:
+        return jsonify({"error": "No image file uploaded (expected field name 'image')"}), 400
+
+    file = request.files["image"]
+    image_bytes = file.read()
+
+    blocks = int(request.form.get("blocks", 4))
+    rows_per_block = int(request.form.get("rows_per_block", 25))
+    options = int(request.form.get("options", 4))
+
+    try:
+        answers = process_omr(image_bytes, blocks, rows_per_block, options)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+    return jsonify({"answers": answers})
+
+
+@app.route("/health", methods=["GET"])
+def health():
+    return jsonify({"status": "ok"})
+
+
+if __name__ == "__main__":
+    import os
+    port = int(os.environ.get("PORT", 8080))
+    app.run(host="0.0.0.0", port=port)

@@ -143,7 +143,7 @@ def is_pdf(file_bytes):
     return file_bytes[:5] == b"%PDF-"
 
 
-def pdf_to_page_images(pdf_bytes, dpi=300):
+def pdf_to_page_images(pdf_bytes, dpi=200):
     """Render every page of a PDF to a BGR numpy image (OpenCV format)."""
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     zoom = dpi / 72  # PDF points are 72 per inch
@@ -158,8 +158,22 @@ def pdf_to_page_images(pdf_bytes, dpi=300):
     return images
 
 
+def normalize_width(image, target_width=1236):
+    """Resize any input image to a consistent width so bubble-size filters
+    work regardless of source resolution (phone photo, scanner DPI, or a
+    PDF rendered at any DPI)."""
+    h, w = image.shape[:2]
+    if w == target_width:
+        return image
+    scale = target_width / w
+    new_size = (target_width, int(round(h * scale)))
+    interp = cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC
+    return cv2.resize(image, new_size, interpolation=interp)
+
+
 def process_omr_image(image, blocks=4, rows_per_block=25, options=4):
     """Run the OMR pipeline on an already-decoded BGR image (numpy array)."""
+    image = normalize_width(image)
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     grid_top = find_header_bar_bottom(gray)
     grid_bottom = min(gray.shape[0], grid_top + 1010)
